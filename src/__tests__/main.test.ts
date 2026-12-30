@@ -77,7 +77,9 @@ const mockExecDefault = (options?: {
         }
         if (args?.[1] === '--cached' && args?.[2] === '--name-only') {
           if (opts?.listeners?.stdout && changedFiles) {
-            opts.listeners.stdout(Buffer.from(changedFiles))
+            opts.listeners.stdout(
+              Buffer.from(changedFiles.replace(/\n/g, '\0'))
+            )
           }
           return 0
         }
@@ -97,15 +99,12 @@ const mockExecDefault = (options?: {
 
 beforeEach(() => {
   jest.resetAllMocks()
-  process.env = {...savedEnv}
-  delete process.env.GITHUB_ACTOR
-  delete process.env.GITHUB_HEAD_REF
-  delete process.env.GITHUB_REF
-  delete process.env.GITHUB_REPOSITORY
-  delete process.env.GITHUB_SERVER_URL
-  delete process.env.GITHUB_API_URL
-  delete process.env.GIT_AUTHOR_DATE
-  delete process.env.GIT_COMMITTER_DATE
+  // Neither the workflow nor the git hook that runs the tests is their subject
+  process.env = Object.fromEntries(
+    Object.entries(savedEnv).filter(
+      ([name]) => !/^(GIT|GITHUB|INPUT)_/.test(name)
+    )
+  )
   global.fetch = jest.fn()
 })
 
@@ -350,9 +349,35 @@ describe('getInputs', () => {
     )
   })
 
-  test('force_push treats invalid values as false', () => {
-    mockInputs({commit_message: 'test', force_push: 'yes'})
-    expect(getInputs().forcePush).toBe(false)
+  describe.each([
+    ['sign_commit', 'signCommit', false],
+    ['force_push', 'forcePush', false],
+    ['skip_if_no_changes', 'skipIfNoChanges', false],
+    ['skip_hooks', 'skipHooks', true],
+    ['dry_run', 'dryRun', false],
+    ['create_branch', 'createBranch', false],
+    ['create_pr', 'createPr', false],
+    ['pr_draft', 'prDraft', false],
+    ['amend', 'amend', false],
+    ['retry_on_conflict', 'retryOnConflict', false]
+  ] as const)('boolean input %s', (input, key, whenEmpty) => {
+    test.each([
+      ['true', true],
+      ['True', true],
+      ['TRUE', true],
+      ['false', false],
+      ['False', false],
+      ['FALSE', false],
+      ['', whenEmpty]
+    ])('reads %j as %s', (value, expected) => {
+      mockInputs({commit_message: 'test', [input]: value})
+      expect(getInputs()[key]).toBe(expected)
+    })
+
+    test.each(['yes', '1', 'tRUE', '0'])('rejects %j', value => {
+      mockInputs({commit_message: 'test', [input]: value})
+      expect(() => getInputs()).toThrow(`Invalid value for ${input}`)
+    })
   })
 
   test('skip_hooks defaults to true when not set', () => {
@@ -683,8 +708,8 @@ describe('run', () => {
         (c: any[]) => c[0] === 'git' && c[1]?.[0] === 'add'
       )
       expect(addCalls).toHaveLength(2)
-      expect(addCalls[0][1]).toEqual(['add', 'a.txt'])
-      expect(addCalls[1][1]).toEqual(['add', 'b.txt'])
+      expect(addCalls[0][1]).toEqual(['add', '--', 'a.txt'])
+      expect(addCalls[1][1]).toEqual(['add', '--', 'b.txt'])
     })
 
     test('handles quoted paths with spaces', async () => {
@@ -699,7 +724,7 @@ describe('run', () => {
         (c: any[]) => c[0] === 'git' && c[1]?.[0] === 'add'
       )
       expect(addCalls).toHaveLength(3)
-      expect(addCalls[1][1]).toEqual(['add', 'file with spaces.txt'])
+      expect(addCalls[1][1]).toEqual(['add', '--', 'file with spaces.txt'])
     })
   })
 
@@ -840,7 +865,7 @@ describe('run', () => {
       // Real fs ops are safe (temp dirs). Only exec is mocked.
       mockExecFn.mockImplementation(
         async (cmd: string, args?: string[], opts?: any): Promise<number> => {
-          if (cmd === 'gpg' && args?.[0] === '--list-secret-keys') {
+          if (cmd === 'gpg' && args?.[0] === '--show-keys') {
             opts?.listeners?.stdout?.(
               Buffer.from('sec:u:4096:1:ABCDEF1234567890:1234567890:::\n')
             )
@@ -858,7 +883,7 @@ describe('run', () => {
             args?.[0] === 'diff' &&
             args?.[2] === '--name-only'
           ) {
-            opts?.listeners?.stdout?.(Buffer.from('file.txt\n'))
+            opts?.listeners?.stdout?.(Buffer.from('file.txt\0'))
             return 0
           }
           if (cmd === 'git' && args?.[0] === 'rev-parse') {
@@ -905,15 +930,32 @@ describe('run', () => {
       expect(mockSetOutput).toHaveBeenCalledWith('changed_files', '[]')
     })
 
-    test('resets staging area after dry run', async () => {
-      mockInputs({...defaultInputs, dry_run: 'true'})
+    test('works on a copy of the index and leaves git settings alone', async () => {
+      const usedIndexes: (string | undefined)[] = []
+      process.env.GITHUB_REPOSITORY = 'owner/repo'
+      mockInputs({...defaultInputs, dry_run: 'true', token: 'ghp_test'})
       mockExecDefault({hasChanges: true})
+      const execute = mockExecFn.getMockImplementation() as typeof exec.exec
+      mockExecFn.mockImplementation(
+        async (
+          cmd: string,
+          args?: string[],
+          opts?: exec.ExecOptions
+        ): Promise<number> => {
+          if (args?.[0] === 'add') usedIndexes.push(process.env.GIT_INDEX_FILE)
+          return execute(cmd, args, opts)
+        }
+      )
       await run()
 
-      const resetCall = mockExecFn.mock.calls.find(
-        (c: any[]) => c[0] === 'git' && c[1]?.[0] === 'reset'
+      expect(usedIndexes).toEqual([expect.stringContaining('commit-push-')])
+      expect(process.env.GIT_INDEX_FILE).toBeUndefined()
+      const commands = mockExecFn.mock.calls.map(
+        (c: any[]): unknown => c[1]?.[0]
       )
-      expect(resetCall).toBeDefined()
+      for (const command of ['reset', 'config', 'remote']) {
+        expect(commands).not.toContain(command)
+      }
     })
   })
 
@@ -996,7 +1038,7 @@ describe('run', () => {
       expect(pushCall![1]).not.toContain('refs/heads/refs/heads/')
     })
 
-    test('pushes without refs/heads/ prefix by default', async () => {
+    test('pushes with refs/heads/ prefix by default', async () => {
       mockInputs({...defaultInputs, branch: 'existing-branch'})
       mockExecDefault({hasChanges: true, commitSha: 'sha1'})
       await run()
@@ -1004,14 +1046,14 @@ describe('run', () => {
       const pushCall = mockExecFn.mock.calls.find(
         (c: any[]) => c[0] === 'git' && c[1]?.[0] === 'push'
       )
-      expect(pushCall![1]).toContain('HEAD:existing-branch')
+      expect(pushCall![1]).toContain('HEAD:refs/heads/existing-branch')
     })
   })
 
   // ---------- Token authentication ----------
 
   describe('token authentication', () => {
-    test('sets remote URL with token', async () => {
+    test('gives the token to git in the environment, not in arguments', async () => {
       process.env.GITHUB_REPOSITORY = 'owner/repo'
       process.env.GITHUB_SERVER_URL = 'https://github.com'
       mockInputs({...defaultInputs, token: 'ghp_test123'})
@@ -1022,7 +1064,20 @@ describe('run', () => {
         (c: any[]) =>
           c[0] === 'git' && c[1]?.[0] === 'remote' && c[1]?.[1] === 'set-url'
       )
-      expect(remoteCall![1][3]).toContain('x-access-token:ghp_test123')
+      expect(remoteCall![1][3]).toBe(
+        'https://x-access-token@github.com/owner/repo.git'
+      )
+
+      const credentials = Buffer.from('x-access-token:ghp_test123').toString(
+        'base64'
+      )
+      expect(mockSetSecret).toHaveBeenCalledWith(credentials)
+      expect(Object.values(process.env)).toContain(
+        `AUTHORIZATION: basic ${credentials}`
+      )
+      const visible = JSON.stringify(mockExecFn.mock.calls)
+      expect(visible).not.toContain('ghp_test123')
+      expect(visible).not.toContain(credentials)
     })
 
     test('masks token with core.setSecret', async () => {
@@ -1268,7 +1323,7 @@ describe('run', () => {
         ])
       })
 
-      let revParseCount = 0
+      let commitCount = 0
       mockExecFn.mockImplementation(
         async (cmd: string, args?: string[], opts?: any): Promise<number> => {
           if (
@@ -1283,12 +1338,15 @@ describe('run', () => {
             args?.[0] === 'diff' &&
             args?.[2] === '--name-only'
           ) {
-            opts?.listeners?.stdout?.(Buffer.from('file.txt\n'))
+            opts?.listeners?.stdout?.(Buffer.from('file.txt\0'))
+            return 0
+          }
+          if (cmd === 'git' && args?.[0] === 'commit') {
+            commitCount++
             return 0
           }
           if (cmd === 'git' && args?.[0] === 'rev-parse') {
-            revParseCount++
-            opts?.listeners?.stdout?.(Buffer.from(`sha${revParseCount}\n`))
+            opts?.listeners?.stdout?.(Buffer.from(`sha${commitCount}\n`))
             return 0
           }
           return 0
@@ -1301,13 +1359,11 @@ describe('run', () => {
       )
       expect(commitCalls).toHaveLength(2)
 
-      // Each commit is preceded by a rev-parse for its template vars
-      // (sha1, sha3), so commit rev-parses get sha2 and sha4
       expect(mockSetOutput).toHaveBeenCalledWith(
         'commit_shas',
-        JSON.stringify(['sha2', 'sha4'])
+        JSON.stringify(['sha1', 'sha2'])
       )
-      expect(mockSetOutput).toHaveBeenCalledWith('commit_sha', 'sha4')
+      expect(mockSetOutput).toHaveBeenCalledWith('commit_sha', 'sha2')
     })
 
     test('only pushes once for multiple commits', async () => {
@@ -1343,8 +1399,8 @@ describe('run', () => {
         (c: any[]) => c[0] === 'git' && c[1]?.[0] === 'add'
       )
       expect(addCalls).toHaveLength(2)
-      expect(addCalls[0][1]).toEqual(['add', 'a.txt'])
-      expect(addCalls[1][1]).toEqual(['add', 'b.txt'])
+      expect(addCalls[0][1]).toEqual(['add', '--', 'a.txt'])
+      expect(addCalls[1][1]).toEqual(['add', '--', 'b.txt'])
     })
 
     test('fails when a commit in the array has no files', async () => {
@@ -1467,7 +1523,7 @@ describe('run', () => {
             return 0
           }
           if (cmd === 'git' && args?.[0] === 'show') {
-            opts?.listeners?.stdout?.(Buffer.from('a.txt\nb.txt\n'))
+            opts?.listeners?.stdout?.(Buffer.from('a.txt\0b.txt\0'))
             return 0
           }
           return 0
@@ -1478,7 +1534,13 @@ describe('run', () => {
       const showCall = mockExecFn.mock.calls.find(
         (c: any[]) => c[0] === 'git' && c[1]?.[0] === 'show'
       )
-      expect(showCall![1]).toEqual(['show', '--name-only', '--format=', 'HEAD'])
+      expect(showCall![1]).toEqual([
+        'show',
+        '--name-only',
+        '--format=',
+        '-z',
+        'HEAD'
+      ])
       expect(mockSetOutput).toHaveBeenCalledWith('committed', 'true')
       expect(mockSetOutput).toHaveBeenCalledWith(
         'changed_files',
@@ -1670,7 +1732,7 @@ describe('run', () => {
             args?.[0] === 'diff' &&
             args?.[2] === '--name-only'
           ) {
-            opts?.listeners?.stdout?.(Buffer.from('file.txt\n'))
+            opts?.listeners?.stdout?.(Buffer.from('file.txt\0'))
             return 0
           }
           if (cmd === 'git' && args?.[0] === 'rev-parse') {
@@ -1680,6 +1742,9 @@ describe('run', () => {
           if (cmd === 'git' && args?.[0] === 'push') {
             pushCount++
             return pushCount <= 1 ? 1 : 0
+          }
+          if (cmd === 'git' && args?.[0] === 'rev-list') {
+            opts?.listeners?.stdout?.(Buffer.from('sha2\n'))
           }
           return 0
         }
@@ -1701,6 +1766,7 @@ describe('run', () => {
       expect(pullCall![1]).toContain('--rebase')
 
       expect(mockSetOutput).toHaveBeenCalledWith('committed', 'true')
+      expect(mockSetOutput).toHaveBeenCalledWith('commit_sha', 'sha2')
     })
 
     test('fails after max retries', async () => {
@@ -1879,7 +1945,7 @@ describe('run', () => {
       const pushCall = mockExecFn.mock.calls.find(
         (c: any[]) => c[0] === 'git' && c[1]?.[0] === 'push'
       )
-      expect(pushCall![1]).toContain('HEAD:v2.0.0')
+      expect(pushCall![1]).toContain('HEAD:refs/tags/v2.0.0')
     })
 
     test('uses GITHUB_REF for branch events', async () => {
@@ -1891,7 +1957,7 @@ describe('run', () => {
       const pushCall = mockExecFn.mock.calls.find(
         (c: any[]) => c[0] === 'git' && c[1]?.[0] === 'push'
       )
-      expect(pushCall![1]).toContain('HEAD:develop')
+      expect(pushCall![1]).toContain('HEAD:refs/heads/develop')
     })
 
     test('falls back to main for unknown ref format', async () => {
@@ -1903,7 +1969,7 @@ describe('run', () => {
       const pushCall = mockExecFn.mock.calls.find(
         (c: any[]) => c[0] === 'git' && c[1]?.[0] === 'push'
       )
-      expect(pushCall![1]).toContain('HEAD:main')
+      expect(pushCall![1]).toContain('HEAD:refs/heads/main')
     })
   })
 
